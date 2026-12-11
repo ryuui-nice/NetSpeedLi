@@ -1,6 +1,8 @@
 mod config;
 mod autostart;
+mod fullscreen;
 mod network;
+mod route_notify;
 mod placement;
 mod sampler;
 mod text_format;

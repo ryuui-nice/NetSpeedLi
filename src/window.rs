@@ -42,7 +42,9 @@ mod imp {
     use crate::{
         autostart,
         config::{self, clamp_opacity},
+        fullscreen,
         network,
+        route_notify,
         placement::{clamp_whole_window, Rect as PrepRect},
         sampler::{CounterSample, RateSampler},
         text_format::format_speed,
@@ -61,6 +63,7 @@ mod imp {
         up_text: String,
         font: Option<FontHandle>,
         dpi: u32,
+        route_handle: Option<route_notify::NotificationHandle>,
     }
 
     static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -75,6 +78,7 @@ mod imp {
                 up_text: "0 B/s".to_string(),
                 font: None,
                 dpi: 96,
+                route_handle: None,
             })
         })
     }
@@ -370,13 +374,45 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_DESTROY => {
+                // 退出顺序：停定时器 -> 注销路由通知 -> 释放字体等状态。
                 let _ = KillTimer(hwnd, 1);
+                let handle = { lock_state().route_handle.take() };
+                if let Some(h) = &handle {
+                    route_notify::unregister(h);
+                }
+                {
+                    let mut st = lock_state();
+                    if let Some(f) = st.font.take() {
+                        let _ = DeleteObject(f.0);
+                    }
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_POWERBROADCAST => {
+                let ev = wparam.0 as u32;
+                if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                    let mut st = lock_state();
+                    st.sampler.reset();
+                    st.down_text = "0 B/s".to_string();
+                    st.up_text = "0 B/s".to_string();
+                    drop(st);
+                    let _ = InvalidateRect(hwnd, None, true);
+                }
+                LRESULT(1)
+            }
             WM_TIMER => {
-                sample_tick();
-                let _ = InvalidateRect(hwnd, None, true);
+                if fullscreen::foreground_is_fullscreen(hwnd) {
+                    if IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                } else {
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    sample_tick();
+                    let _ = InvalidateRect(hwnd, None, true);
+                }
                 LRESULT(0)
             }
             WM_NCHITTEST => {
@@ -446,6 +482,12 @@ mod imp {
                     (st.cfg.clone(), st.config_path.clone())
                 };
                 let _ = try_save(&snapshot.0, &snapshot.1);
+                LRESULT(0)
+            }
+            _ if route_notify::message_id() != 0 && msg == route_notify::message_id() => {
+                // 路由已变更：立即重选并采样；接口变化时 sampler 按 LUID 变化自动重置基线。
+                sample_tick();
+                let _ = InvalidateRect(hwnd, None, true);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -533,6 +575,9 @@ mod imp {
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(hwnd, 1, 1000, None);
+            if let Some(h) = route_notify::register(hwnd) {
+                lock_state().route_handle = Some(h);
+            }
             sample_tick();
             let _ = InvalidateRect(hwnd, None, true);
 
