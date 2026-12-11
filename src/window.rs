@@ -3,6 +3,60 @@
 
 use crate::config::AppConfig;
 
+/// 启动尺寸决策（纯函数）：有已保存尺寸且 DPI 与当前一致时沿用保存值；
+/// DPI 变化后按当前 DPI 重新测量，避免旧像素尺寸装新字号导致裁剪。
+pub fn startup_window_size(
+    cfg: &AppConfig,
+    current_dpi: u32,
+    measured: (i32, i32),
+) -> (i32, i32) {
+    let has_saved = cfg.width > 0 && cfg.height > 0;
+    let dpi_mismatch = cfg.dpi != 0 && cfg.dpi != current_dpi;
+    if has_saved && !dpi_mismatch {
+        (cfg.width as i32, cfg.height as i32)
+    } else {
+        measured
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_size_kept_when_dpi_matches() {
+        let mut cfg = AppConfig::default();
+        cfg.width = 260;
+        cfg.height = 120;
+        cfg.dpi = 96;
+        assert_eq!(startup_window_size(&cfg, 96, (320, 140)), (260, 120));
+    }
+
+    #[test]
+    fn dpi_mismatch_remeasures() {
+        let mut cfg = AppConfig::default();
+        cfg.width = 260;
+        cfg.height = 120;
+        cfg.dpi = 96;
+        assert_eq!(startup_window_size(&cfg, 144, (390, 180)), (390, 180));
+    }
+
+    #[test]
+    fn legacy_zero_dpi_keeps_saved_size() {
+        let mut cfg = AppConfig::default();
+        cfg.width = 260;
+        cfg.height = 120;
+        // cfg.dpi == 0 表示旧配置从未记录 DPI
+        assert_eq!(startup_window_size(&cfg, 144, (390, 180)), (260, 120));
+    }
+
+    #[test]
+    fn no_saved_size_uses_measured() {
+        let cfg = AppConfig::default();
+        assert_eq!(startup_window_size(&cfg, 96, (300, 130)), (300, 130));
+    }
+}
+
 #[cfg(not(windows))]
 pub fn run(_config: AppConfig) -> std::io::Result<()> {
     Ok(())
@@ -27,8 +81,9 @@ mod imp {
                 CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
                 EndPaint, EnumDisplayMonitors, FillRgn, GetDC, GetMonitorInfoW,
                 InvalidateRect,
-                GetTextExtentPoint32W, GetTextMetricsW, MONITOR_DEFAULTTOPRIMARY,
-                MonitorFromPoint, ReleaseDC, SelectObject,
+                GetTextExtentPoint32W, GetTextMetricsW, MONITOR_DEFAULTTONEAREST,
+                MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXA,
+                MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
                 SetBkMode, SetTextColor, TextOutW, HDC, HFONT, MONITORINFO, PAINTSTRUCT,
                 SRCCOPY, TEXTMETRICW, TRANSPARENT,
             },
@@ -366,6 +421,53 @@ mod imp {
         }
     }
 
+    unsafe fn monitor_device_name(hwnd: HWND) -> String {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXA {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXA>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info.monitorInfo).as_bool() {
+            let bytes: Vec<u8> = info
+                .szDevice
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as u8)
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    /// 把当前窗体矩形按当前工作区重新钳制（运行期显示器变化时调用）。
+    unsafe fn reclamp_window(hwnd: HWND) {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let areas = work_areas();
+        if areas.is_empty() {
+            return;
+        }
+        let cur = to_prep(r);
+        let clamped = clamp_whole_window(cur, &areas);
+        if clamped != cur {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                clamped.left,
+                clamped.top,
+                clamped.width(),
+                clamped.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     unsafe extern "system" fn wndproc(
         hwnd: HWND,
         msg: u32,
@@ -451,6 +553,7 @@ mod imp {
             WM_DPICHANGED => {
                 let dpi = ((wparam.0 >> 16) & 0xffff) as u32;
                 let suggested = *(lparam.0 as *const RECT);
+                let devname = monitor_device_name(hwnd);
                 {
                     let mut st = lock_state();
                     if let Some(old) = st.font.take() {
@@ -458,6 +561,8 @@ mod imp {
                     }
                     st.font = Some(FontHandle(create_font(dpi)));
                     st.dpi = dpi;
+                    st.cfg.dpi = dpi;
+                    st.cfg.monitor_id = devname;
                 }
                 let _ = SetWindowPos(
                     hwnd,
@@ -468,17 +573,38 @@ mod imp {
                     suggested.bottom - suggested.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                reclamp_window(hwnd);
+                // 落盘新 DPI/几何，避免下个会话用旧像素尺寸装新字号。
+                let mut r2 = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r2);
+                let snapshot = {
+                    let mut st = lock_state();
+                    st.cfg.x = r2.left;
+                    st.cfg.y = r2.top;
+                    st.cfg.width = (r2.right - r2.left).max(0) as u32;
+                    st.cfg.height = (r2.bottom - r2.top).max(0) as u32;
+                    (st.cfg.clone(), st.config_path.clone())
+                };
+                let _ = try_save(&snapshot.0, &snapshot.1);
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                // 分辨率变化/显示器热插拔：运行期重新钳制整窗可见。
+                reclamp_window(hwnd);
                 LRESULT(0)
             }
             WM_EXITSIZEMOVE => {
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
+                let devname = monitor_device_name(hwnd);
                 let snapshot = {
                     let mut st = lock_state();
                     st.cfg.x = r.left;
                     st.cfg.y = r.top;
                     st.cfg.width = (r.right - r.left).max(0) as u32;
                     st.cfg.height = (r.bottom - r.top).max(0) as u32;
+                    st.cfg.dpi = st.dpi;
+                    st.cfg.monitor_id = devname;
                     (st.cfg.clone(), st.config_path.clone())
                 };
                 let _ = try_save(&snapshot.0, &snapshot.1);
@@ -500,12 +626,8 @@ mod imp {
                 let d = GetDpiForSystem();
                 if d == 0 { 96 } else { d }
             };
-            let (def_w, def_h) = measure_default_size(system_dpi);
-            let (width, height) = if cfg.width > 0 && cfg.height > 0 {
-                (cfg.width as i32, cfg.height as i32)
-            } else {
-                (def_w, def_h)
-            };
+            let measured = measure_default_size(system_dpi);
+            let (width, height) = super::startup_window_size(&cfg, system_dpi, measured);
             let mut rect = if cfg.width > 0 && cfg.height > 0 {
                 PrepRect { left: cfg.x, top: cfg.y, right: cfg.x + width, bottom: cfg.y + height }
             } else {
@@ -571,6 +693,8 @@ mod imp {
                 let mut st = lock_state();
                 st.dpi = if dpi == 0 { system_dpi } else { dpi };
                 st.font = Some(FontHandle(create_font(st.dpi)));
+                st.cfg.dpi = st.dpi;
+                st.cfg.monitor_id = monitor_device_name(hwnd);
             }
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

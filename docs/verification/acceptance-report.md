@@ -7,8 +7,8 @@
 | 项目 | 值 |
 | --- | --- |
 | exe | `netspeedlite.exe`（Release，`cargo build --release`） |
-| 大小 | 629,248 字节（约 0.60 MB，目标 ≤5 MB ✅） |
-| SHA256 | `ecaef43a1d7cf41ae755c17bc4aafeeb975ef94ad666053bf6bff2afb5d328ed` |
+| 大小 | 631,296 字节（约 0.60 MB，目标 ≤5 MB ✅） |
+| SHA256 | `1c93e102e4427a28a46b725c496fd7ae6836a69d05339fc713c6b5cb27e641eb`（终审修复后二进制，PE Subsystem=2 Windows GUI；性能数字待最终 exe 复测后刷新） |
 | 测试机 | Windows 11 工作机（本地操作，单屏，Realtek Gaming 2.5GbE） |
 
 ## 性能实测（回填）
@@ -62,6 +62,15 @@ CPU60Avg=0
 
 - 最终二进制与 Task 8 通过时的代码相同（Task 9 仅文档与测量），第 2/9/10 项的最终确认可结合本次测量脚本一并完成。
 - 未测项均为环境限制（单屏、无双栈双网卡布局、未做注销登录），不构成已测项的失败；补测条件见 README 已知限制。
+
+## 终审后修复（待最终 exe 复测）
+
+独立终审（full-branch review）发现并已修复：
+
+1. **控制台子系统（Critical）**：原 exe 为 console 子系统，Explorer/自启启动会带出黑窗。已改为 GUI 子系统并经 objdump 核验 Subsystem=2；待 Win11 双击/自启无黑窗复测与启动毫秒数复测。
+2. **运行期显示拓扑变化**：新增 `WM_DISPLAYCHANGE` 与 `WM_DPICHANGED` 后整窗重新钳制。
+3. **DPI 持久化**：`cfg.dpi/monitor_id` 在保存与 DPI 变化时回填；启动时 DPI 不一致则按当前 DPI 重测尺寸（单元测试覆盖）。
+4. **自动隐藏任务栏时最大化误判**：前台窗口带 `WS_MAXIMIZE` 时不判全屏（单元测试覆盖）。
 
 ## 验收结论
 

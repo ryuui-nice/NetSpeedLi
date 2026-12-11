@@ -18,7 +18,9 @@ pub fn foreground_is_fullscreen(
         Graphics::Gdi::{
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
-        UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect},
+        UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GWL_STYLE,
+        },
     };
 
     fn to_prep(r: RECT) -> Rect {
@@ -35,6 +37,12 @@ pub fn foreground_is_fullscreen(
         if len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "#32768" {
             return false; // 菜单窗口本身不算全屏
         }
+        // 最大化普通窗口不是全屏应用（任务栏自动隐藏时它会覆盖整屏，
+        // 只按矩形判定会误隐藏悬浮窗）。
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if is_maximized_style(style) {
+            return false;
+        }
         let mut rect = RECT::default();
         if GetWindowRect(fg, &mut rect).is_err() {
             return false;
@@ -49,6 +57,12 @@ pub fn foreground_is_fullscreen(
         }
         is_fullscreen_rect(to_prep(rect), to_prep(info.rcMonitor))
     }
+}
+
+pub fn is_maximized_style(style: u32) -> bool {
+    // WS_MAXIMIZE = 0x0100_0000。最大化普通窗口（任务栏自动隐藏时覆盖整屏）
+    // 不是全屏应用；真全屏视频/游戏通常为 WS_POPUP，不带此位。
+    style & 0x0100_0000 != 0
 }
 
 #[cfg(not(windows))]
@@ -82,6 +96,14 @@ mod tests {
         let mon = r(0, 0, 1920, 1080);
         assert!(is_fullscreen_rect(r(1, 0, 1919, 1080), mon), "差 1px 应判全屏");
         assert!(!is_fullscreen_rect(r(3, 0, 1917, 1080), mon), "差 3px 不应判全屏");
+    }
+
+    #[test]
+    fn maximized_style_detected() {
+        // WS_MAXIMIZE = 0x0100_0000；普通/全屏 popup 样式不带该位。
+        assert!(is_maximized_style(0x0100_0000 | 0x00CF_0000));
+        assert!(!is_maximized_style(0x8000_0000 | 0x00CF_0000));
+        assert!(!is_maximized_style(0));
     }
 
     #[test]
