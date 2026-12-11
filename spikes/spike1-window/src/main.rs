@@ -51,14 +51,15 @@ unsafe fn paint(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn show_menu(hwnd: HWND, lparam: LPARAM) {
-    let previous_foreground = GetForegroundWindow();
-
-    let mut pt = POINT {
+unsafe fn screen_point_from_lparam(lparam: LPARAM) -> POINT {
+    POINT {
         x: ((lparam.0 & 0xffff) as u16) as i16 as i32,
         y: (((lparam.0 >> 16) & 0xffff) as u16) as i16 as i32,
-    };
-    let _ = ClientToScreen(hwnd, &mut pt);
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, pt: POINT) {
+    let previous_foreground = GetForegroundWindow();
 
     let Ok(menu) = CreatePopupMenu() else {
         return;
@@ -100,7 +101,25 @@ unsafe extern "system" fn wndproc(
         WM_NCHITTEST => LRESULT(HTCAPTION as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_RBUTTONUP => {
-            show_menu(hwnd, lparam);
+            // 客户区右键：lparam 为客户坐标，需要转换到屏幕坐标。
+            let mut pt = screen_point_from_lparam(lparam);
+            let _ = ClientToScreen(hwnd, &mut pt);
+            show_menu(hwnd, pt);
+            LRESULT(0)
+        }
+        WM_NCRBUTTONUP => {
+            // 全窗 HTCAPTION 区域的右键走非客户区消息，lparam 已是屏幕坐标。
+            // Spike 1 实测发现：只处理 WM_RBUTTONUP 时右键无菜单，此分支为修复路径，
+            // 正式实现（Task 6/7）同样必须覆盖非客户区右键或 WM_CONTEXTMENU。
+            show_menu(hwnd, screen_point_from_lparam(lparam));
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            let mut pt = screen_point_from_lparam(lparam);
+            if pt.x == -1 && pt.y == -1 {
+                let _ = GetCursorPos(&mut pt);
+            }
+            show_menu(hwnd, pt);
             LRESULT(0)
         }
         WM_COMMAND => {
