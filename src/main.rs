@@ -1,4 +1,5 @@
 mod config;
+mod autostart;
 mod network;
 mod placement;
 mod sampler;

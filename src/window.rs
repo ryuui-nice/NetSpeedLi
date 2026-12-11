@@ -12,6 +12,7 @@ pub fn run(_config: AppConfig) -> std::io::Result<()> {
 mod imp {
     use super::AppConfig;
     use std::{
+        path::PathBuf,
         sync::{Mutex, OnceLock},
         time::Instant,
     };
@@ -22,9 +23,10 @@ mod imp {
                 COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
             },
             Graphics::Gdi::{
-                BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-                CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
-                EnumDisplayMonitors, FillRgn, GetDC, GetMonitorInfoW, InvalidateRect,
+                BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+                CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
+                EndPaint, EnumDisplayMonitors, FillRgn, GetDC, GetMonitorInfoW,
+                InvalidateRect,
                 GetTextExtentPoint32W, GetTextMetricsW, MONITOR_DEFAULTTOPRIMARY,
                 MonitorFromPoint, ReleaseDC, SelectObject,
                 SetBkMode, SetTextColor, TextOutW, HDC, HFONT, MONITORINFO, PAINTSTRUCT,
@@ -38,7 +40,8 @@ mod imp {
         },
     };
     use crate::{
-        config::clamp_opacity,
+        autostart,
+        config::{self, clamp_opacity},
         network,
         placement::{clamp_whole_window, Rect as PrepRect},
         sampler::{CounterSample, RateSampler},
@@ -52,6 +55,7 @@ mod imp {
 
     struct AppState {
         cfg: AppConfig,
+        config_path: PathBuf,
         sampler: RateSampler,
         down_text: String,
         up_text: String,
@@ -65,6 +69,7 @@ mod imp {
         STATE.get_or_init(|| {
             Mutex::new(AppState {
                 cfg: AppConfig::default(),
+                config_path: PathBuf::new(),
                 sampler: RateSampler::new(),
                 down_text: "0 B/s".to_string(),
                 up_text: "0 B/s".to_string(),
@@ -218,6 +223,145 @@ mod imp {
         let _ = EndPaint(hwnd, &ps);
     }
 
+    const ID_LOCK: usize = 1101;
+    const ID_AUTOSTART: usize = 1102;
+    const ID_EXIT: usize = 1103;
+    const OPACITY_IDS: [usize; 4] = [1201, 1202, 1203, 1204];
+    const OPACITY_VALUES: [u8; 4] = [50, 70, 85, 100];
+
+    fn current_config_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("NetSpeedLite").join("config.toml")
+    }
+
+    fn try_save(cfg: &AppConfig, path: &std::path::Path) -> bool {
+        match config::save_atomic(path, cfg) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("netspeedlite: save config failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn screen_point_from_lparam(lparam: LPARAM) -> POINT {
+        POINT {
+            x: ((lparam.0 & 0xffff) as u16) as i16 as i32,
+            y: (((lparam.0 >> 16) & 0xffff) as u16) as i16 as i32,
+        }
+    }
+
+    unsafe fn show_menu(hwnd: HWND, pt: POINT) {
+        let previous_foreground = GetForegroundWindow();
+        let (locked, opacity, autostart_on) = {
+            let st = lock_state();
+            (st.cfg.locked, st.cfg.opacity_percent, st.cfg.autostart)
+        };
+
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(submenu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            return;
+        };
+
+        for (i, value) in OPACITY_VALUES.iter().enumerate() {
+            let label = wide(&format!("{value}%"));
+            let flags = if opacity == *value { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(submenu, flags, OPACITY_IDS[i], PCWSTR(label.as_ptr()));
+        }
+        let opacity_label = wide("透明度");
+        let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(opacity_label.as_ptr()));
+
+        let lock_flags = if locked { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let lock_label = wide("锁定位置");
+        let _ = AppendMenuW(menu, lock_flags, ID_LOCK, PCWSTR(lock_label.as_ptr()));
+
+        let start_flags = if autostart_on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let start_label = wide("开机启动");
+        let _ = AppendMenuW(menu, start_flags, ID_AUTOSTART, PCWSTR(start_label.as_ptr()));
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let exit_label = wide("退出");
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(exit_label.as_ptr()));
+
+        // 菜单弹出期间临时成为前台；关闭后尝试恢复（受系统前台规则限制，
+        // 行为验收见设计 §13 第 4 条：不持续抢占、输入不中断）。
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenuEx(
+            menu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        if !previous_foreground.0.is_null() {
+            let _ = SetForegroundWindow(previous_foreground);
+        }
+        let _ = DestroyMenu(menu);
+        let _ = DestroyMenu(submenu);
+    }
+
+    unsafe fn handle_command(hwnd: HWND, id: usize) {
+        // 先快照，释放锁后做文件/注册表 IO，避免持锁跨越慢操作。
+        let (old_cfg, path) = {
+            let st = lock_state();
+            (st.cfg.clone(), st.config_path.clone())
+        };
+
+        if id == ID_EXIT {
+            let _ = try_save(&old_cfg, &path);
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+
+        if id == ID_LOCK || OPACITY_IDS.contains(&id) {
+            let mut new_cfg = old_cfg.clone();
+            let mut new_opacity: Option<u8> = None;
+            if id == ID_LOCK {
+                new_cfg.locked = !new_cfg.locked;
+            } else {
+                let idx = OPACITY_IDS.iter().position(|&x| x == id).unwrap();
+                new_cfg.opacity_percent = OPACITY_VALUES[idx];
+                new_opacity = Some(new_cfg.opacity_percent);
+            }
+            if try_save(&new_cfg, &path) {
+                let mut st = lock_state();
+                st.cfg = new_cfg;
+                drop(st);
+                if let Some(v) = new_opacity {
+                    let alpha = ((clamp_opacity(v) as u32 * 255) / 100) as u8;
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+            }
+            // 保存失败：内存状态保持不变即回滚，菜单下次弹出状态自洽。
+            return;
+        }
+
+        if id == ID_AUTOSTART {
+            let want = !old_cfg.autostart;
+            let exe_path = std::env::current_exe().unwrap_or_default();
+            match autostart::set_enabled(&exe_path, want) {
+                Ok(()) => {
+                    let mut new_cfg = old_cfg.clone();
+                    new_cfg.autostart = want;
+                    if try_save(&new_cfg, &path) {
+                        lock_state().cfg = new_cfg;
+                    } else {
+                        // 配置落盘失败：回滚注册表，保持一致。
+                        let _ = autostart::set_enabled(&exe_path, old_cfg.autostart);
+                    }
+                }
+                Err(e) => {
+                    // 注册表失败：不改勾选状态，仅记日志（V1 不弹错误框）。
+                    eprintln!("netspeedlite: set autostart={want} failed: {e}");
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn wndproc(
         hwnd: HWND,
         msg: u32,
@@ -240,6 +384,29 @@ mod imp {
                 LRESULT(if locked { HTCLIENT } else { HTCAPTION } as isize)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // 三条右键路径全覆盖（Spike 1 发现：全窗 HTCAPTION 时右键走非客户区）：
+            WM_RBUTTONUP => {
+                let mut pt = screen_point_from_lparam(lparam);
+                let _ = ClientToScreen(hwnd, &mut pt);
+                show_menu(hwnd, pt);
+                LRESULT(0)
+            }
+            WM_NCRBUTTONUP => {
+                show_menu(hwnd, screen_point_from_lparam(lparam));
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                let mut pt = screen_point_from_lparam(lparam);
+                if pt.x == -1 && pt.y == -1 {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                show_menu(hwnd, pt);
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                handle_command(hwnd, (wparam.0 & 0xffff) as usize);
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 paint(hwnd);
@@ -270,11 +437,15 @@ mod imp {
             WM_EXITSIZEMOVE => {
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
-                let mut st = lock_state();
-                st.cfg.x = r.left;
-                st.cfg.y = r.top;
-                st.cfg.width = (r.right - r.left).max(0) as u32;
-                st.cfg.height = (r.bottom - r.top).max(0) as u32;
+                let snapshot = {
+                    let mut st = lock_state();
+                    st.cfg.x = r.left;
+                    st.cfg.y = r.top;
+                    st.cfg.width = (r.right - r.left).max(0) as u32;
+                    st.cfg.height = (r.bottom - r.top).max(0) as u32;
+                    (st.cfg.clone(), st.config_path.clone())
+                };
+                let _ = try_save(&snapshot.0, &snapshot.1);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -315,6 +486,7 @@ mod imp {
             {
                 let mut st = lock_state();
                 st.cfg = cfg.clone();
+                st.config_path = current_config_path();
                 st.dpi = system_dpi;
             }
 
