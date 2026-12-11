@@ -1,4 +1,4 @@
-# NetSpeedLite Task 9 性能测量脚本（PowerShell）
+﻿# NetSpeedLite Task 9 性能测量脚本（PowerShell）
 # 在 netspeedlite.exe 所在目录执行；运行前确保没有正在运行的实例。
 $exe = (Resolve-Path .\netspeedlite.exe).Path
 "ExeMB=$([math]::Round((Get-Item $exe).Length/1MB,3))"

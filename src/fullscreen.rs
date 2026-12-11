@@ -41,12 +41,6 @@ pub fn foreground_is_fullscreen(
                 return false;
             }
         }
-        // 最大化普通窗口不是全屏应用（任务栏自动隐藏时它会覆盖整屏，
-        // 只按矩形判定会误隐藏悬浮窗）。
-        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
-        if is_maximized_style(style) {
-            return false;
-        }
         let mut rect = RECT::default();
         if GetWindowRect(fg, &mut rect).is_err() {
             return false;
@@ -59,7 +53,15 @@ pub fn foreground_is_fullscreen(
         if !GetMonitorInfoW(mon, &mut info).as_bool() {
             return false;
         }
-        is_fullscreen_rect(to_prep(rect), to_prep(info.rcMonitor))
+        let win_prep = to_prep(rect);
+        let mon_prep = to_prep(info.rcMonitor);
+        // 最大化样式的普通窗口仅在任务栏自动隐藏且矩形外溢时放行（见纯函数注释）；
+        // 精确整屏的全屏窗口（哪怕带 WS_MAXIMIZE，如 Chrome F11）仍判全屏。
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if maximized_is_normal_window(style, taskbar_autohide_active(), win_prep, mon_prep) {
+            return false;
+        }
+        is_fullscreen_rect(win_prep, mon_prep)
     }
 }
 
@@ -71,6 +73,49 @@ pub fn is_maximized_style(style: u32) -> bool {
 
 pub fn is_desktop_class(class_name: &str) -> bool {
     matches!(class_name, "Progman" | "WorkerW")
+}
+
+pub fn rect_overshoots_monitor(win: Rect, monitor: Rect) -> bool {
+    win.left < monitor.left - 2
+        || win.top < monitor.top - 2
+        || win.right > monitor.right + 2
+        || win.bottom > monitor.bottom + 2
+}
+
+/// 最大化样式窗口何时应视作普通窗口而非全屏：
+/// 仅当任务栏处于自动隐藏（此时最大化窗口无任务栏预留、矩形外溢覆盖整屏）
+/// 且其矩形外溢出显示器时。精确整屏的 F11 窗口即使带 WS_MAXIMIZE 也仍算全屏。
+pub fn maximized_is_normal_window(
+    style: u32,
+    taskbar_autohide: bool,
+    win: Rect,
+    monitor: Rect,
+) -> bool {
+    is_maximized_style(style) && taskbar_autohide && rect_overshoots_monitor(win, monitor)
+}
+
+#[cfg(windows)]
+fn taskbar_autohide_active() -> bool {
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::{
+            Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
+            WindowsAndMessaging::FindWindowW,
+        },
+    };
+    unsafe {
+        let class: Vec<u16> = "Shell_TrayWnd".encode_utf16().chain([0]).collect();
+        let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            ..Default::default()
+        };
+        let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+        state & (ABS_AUTOHIDE as usize) != 0
+    }
 }
 
 #[cfg(not(windows))]
@@ -122,6 +167,22 @@ mod tests {
         assert!(!is_desktop_class("Chrome_WidgetWin_1"));
         assert!(!is_desktop_class("#32768"));
         assert!(!is_desktop_class(""));
+    }
+
+    #[test]
+    fn maximized_normal_window_only_with_autohide_and_overshoot() {
+        let mon = r(0, 0, 1920, 1080);
+        let maximized_autohide = r(-8, -8, 1928, 1088); // 自动隐藏时 Chrome 最大化外溢
+        let f11_exact = r(0, 0, 1920, 1080);
+        // 自动隐藏 + 最大化样式 + 外溢 => 普通最大化窗口，不算全屏
+        assert!(maximized_is_normal_window(0x0100_0000, true, maximized_autohide, mon));
+        // F11 精确整屏（状态仍可能带 WS_MAXIMIZE）=> 全屏
+        assert!(!maximized_is_normal_window(0x0100_0000, false, f11_exact, mon));
+        assert!(!maximized_is_normal_window(0x0100_0000, true, f11_exact, mon));
+        // 非最大化样式永不由此规则放行
+        assert!(!maximized_is_normal_window(0x8000_0000, true, maximized_autohide, mon));
+        assert!(rect_overshoots_monitor(maximized_autohide, mon));
+        assert!(!rect_overshoots_monitor(f11_exact, mon));
     }
 
     #[test]
