@@ -237,6 +237,11 @@ unsafe fn run() {
         cancel_err.0, before, after
     );
     // 注意：这里故意不释放 ctx —— 验证的是“不依赖注销语义的安全模式”，不是释放时机。
+    // 双击运行时控制台会随进程退出而关闭，故退出前等待一次，保证结果行可读。
+    println!("请看上方注销结果，按 Enter 退出。");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
 }
 
 #[cfg(windows)]
