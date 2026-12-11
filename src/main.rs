@@ -1,46 +1,59 @@
-mod network;
-#[allow(dead_code)]
 mod config;
-#[allow(dead_code)]
+mod network;
 mod placement;
-// sampler/text_format 在 Task 6 接入窗口主循环前暂无调用方。
-#[allow(dead_code)]
 mod sampler;
-#[allow(dead_code)]
 mod text_format;
-
-#[cfg(windows)]
-use network::{effective_metric, is_virtual};
+mod window;
 
 #[cfg(not(windows))]
 fn main() {
-    println!("netspeedlite 正式入口在 Windows 上运行；本机请用 cargo test 验证纯逻辑。");
+    println!("netspeedlite 仅在 Windows 上运行窗口；本机请用 cargo test 验证纯逻辑。");
+}
+
+#[cfg(windows)]
+fn config_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("NetSpeedLite").join("config.toml")
 }
 
 #[cfg(windows)]
 fn main() {
-    let candidates = network::load_candidates();
-    println!("== 默认路由候选 ({} 条) ==", candidates.len());
-    for c in &candidates {
-        println!(
-            "  {:?} luid={} idx={} type={} tunnel={} up={} routeMetric={} ifaceMetric={:?} effective={:?} virtual={}",
-            c.family,
-            c.interface_luid,
-            c.interface_index,
-            c.interface_type,
-            c.tunnel_type,
-            c.oper_up,
-            c.route_metric,
-            c.interface_metric,
-            effective_metric(c),
-            is_virtual(c)
-        );
-    }
-    match network::select_interface(&candidates) {
-        Some(sel) => println!(
-            "选中接口: {:?} luid={} idx={} effective={}",
-            sel.family, sel.interface_luid, sel.interface_index, sel.effective_metric
-        ),
-        None => println!("选中接口: 无"),
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::GetLastError,
+            System::Threading::CreateMutexW,
+            UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        },
+    };
+
+    unsafe {
+        // 必须在任何窗口创建前声明 Per-Monitor V2（见设计 §10）。
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let mutex_name: Vec<u16> = "NetSpeedLiteSingleInstance"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let _mutex = match CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) {
+            Ok(handle) => handle,
+            Err(e) => {
+                eprintln!("CreateMutexW failed: {e}");
+                return;
+            }
+        };
+        if GetLastError()
+            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+        {
+            return; // 已有实例在运行，二次启动直接退出。
+        }
+
+        let cfg = config::load(&config_path());
+        if let Err(e) = window::run(cfg) {
+            eprintln!("netspeedlite failed: {e}");
+            std::process::exit(1);
+        }
     }
 }

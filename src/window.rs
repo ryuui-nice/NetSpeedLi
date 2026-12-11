@@ -1,0 +1,378 @@
+//! 悬浮窗口：样式、拖动、1 秒采样刷新、GDI 双缓冲绘制、DPI 重排。
+//! 菜单与持久化（Task 7）、全屏/通知接线（Task 8）不在此模块。
+
+use crate::config::AppConfig;
+
+#[cfg(not(windows))]
+pub fn run(_config: AppConfig) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::AppConfig;
+    use std::{
+        sync::{Mutex, OnceLock},
+        time::Instant,
+    };
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::{
+                COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+            },
+            Graphics::Gdi::{
+                BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+                CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+                EnumDisplayMonitors, FillRgn, GetDC, GetMonitorInfoW, InvalidateRect,
+                GetTextExtentPoint32W, GetTextMetricsW, MONITOR_DEFAULTTOPRIMARY,
+                MonitorFromPoint, ReleaseDC, SelectObject,
+                SetBkMode, SetTextColor, TextOutW, HDC, HFONT, MONITORINFO, PAINTSTRUCT,
+                SRCCOPY, TEXTMETRICW, TRANSPARENT,
+            },
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                HiDpi::{GetDpiForSystem, GetDpiForWindow},
+                WindowsAndMessaging::*,
+            },
+        },
+    };
+    use crate::{
+        config::clamp_opacity,
+        network,
+        placement::{clamp_whole_window, Rect as PrepRect},
+        sampler::{CounterSample, RateSampler},
+        text_format::format_speed,
+    };
+
+    /// HFONT 本身非 Send；句柄只在 UI 线程经 Mutex 访问，包装为 Send 的新类型。
+    #[derive(Clone, Copy)]
+    struct FontHandle(HFONT);
+    unsafe impl Send for FontHandle {}
+
+    struct AppState {
+        cfg: AppConfig,
+        sampler: RateSampler,
+        down_text: String,
+        up_text: String,
+        font: Option<FontHandle>,
+        dpi: u32,
+    }
+
+    static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
+
+    fn state() -> &'static Mutex<AppState> {
+        STATE.get_or_init(|| {
+            Mutex::new(AppState {
+                cfg: AppConfig::default(),
+                sampler: RateSampler::new(),
+                down_text: "0 B/s".to_string(),
+                up_text: "0 B/s".to_string(),
+                font: None,
+                dpi: 96,
+            })
+        })
+    }
+
+    fn lock_state() -> std::sync::MutexGuard<'static, AppState> {
+        state().lock().expect("AppState mutex poisoned")
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn leak_wide(s: &str) -> &'static [u16] {
+        Box::leak(wide(s).into_boxed_slice())
+    }
+
+    unsafe fn create_font(dpi: u32) -> HFONT {
+        let height = (((dpi as i32) * 14) / 96).max(8);
+        let name = wide("Segoe UI");
+        CreateFontW(
+            -height, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, PCWSTR(name.as_ptr()),
+        )
+    }
+
+    unsafe fn measure_default_size(dpi: u32) -> (i32, i32) {
+        let font = create_font(dpi);
+        let dc = GetDC(None);
+        let old = SelectObject(dc, font);
+        let text = wide("↓ 999.9 MB/s");
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut tm);
+        let _ = SelectObject(dc, old);
+        let _ = DeleteObject(font);
+        let _ = ReleaseDC(None, dc);
+        let pad_x = (((dpi as i32) * 12) / 96).max(6);
+        let pad_y = (((dpi as i32) * 8) / 96).max(4);
+        let line_gap = (((dpi as i32) * 6) / 96).max(2);
+        (size.cx + 2 * pad_x, tm.tmHeight * 2 + line_gap + 2 * pad_y)
+    }
+
+    fn to_prep(r: RECT) -> PrepRect {
+        PrepRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+    }
+
+    unsafe fn primary_work_area() -> PrepRect {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            to_prep(info.rcWork)
+        } else {
+            PrepRect { left: 0, top: 0, right: 1920, bottom: 1040 }
+        }
+    }
+
+    unsafe fn work_areas() -> Vec<PrepRect> {
+        unsafe extern "system" fn enum_proc(
+            monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+            _dc: HDC,
+            _clip: *mut RECT,
+            lp: LPARAM,
+        ) -> windows::Win32::Foundation::BOOL {
+            let areas = &mut *(lp.0 as *mut Vec<PrepRect>);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let r = info.rcWork;
+                areas.push(PrepRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+            }
+            windows::Win32::Foundation::TRUE
+        }
+        let mut areas: Vec<PrepRect> = Vec::new();
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut areas as *mut Vec<PrepRect> as isize),
+        );
+        areas
+    }
+
+    fn sample_tick() {
+        let mut rate: Option<(u64, u64)> = None;
+        let candidates = network::load_candidates();
+        if let Some(sel) = network::select_interface(&candidates) {
+            if let Some((inn, out)) = network::load_counter(sel.interface_luid) {
+                let mut st = lock_state();
+                rate = st.sampler.rate(
+                    sel.interface_luid,
+                    CounterSample { in_octets: inn, out_octets: out, at: Instant::now() },
+                );
+            }
+        }
+        let (down, up) = rate.unwrap_or((0, 0));
+        let mut st = lock_state();
+        st.down_text = format_speed(down);
+        st.up_text = format_speed(up);
+    }
+
+    unsafe fn paint(hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let screen_dc = BeginPaint(hwnd, &mut ps);
+        let mut crect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut crect);
+        let (w, h) = (crect.right - crect.left, crect.bottom - crect.top);
+        if w > 0 && h > 0 {
+            let (down, up, font, dpi) = {
+                let st = lock_state();
+                (st.down_text.clone(), st.up_text.clone(), st.font, st.dpi)
+            };
+            let mem = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old_bmp = SelectObject(mem, bmp);
+
+            let brush = CreateSolidBrush(COLORREF(0x0020_2124));
+            let radius = (((dpi as i32) * 10) / 96).clamp(4, 24);
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
+            let _ = FillRgn(mem, rgn, brush);
+            let _ = DeleteObject(rgn);
+            let _ = DeleteObject(brush);
+
+            if let Some(f) = font {
+                let _ = SelectObject(mem, f.0);
+            }
+            let _ = SetBkMode(mem, TRANSPARENT);
+            let _ = SetTextColor(mem, COLORREF(0x00FF_FFFF));
+            let pad_x = (((dpi as i32) * 12) / 96).max(6);
+            let pad_y = (((dpi as i32) * 8) / 96).max(4);
+            let line_h = (((dpi as i32) * 20) / 96).max(14);
+            let line1 = wide(&format!("↓ {down}"));
+            let line2 = wide(&format!("↑ {up}"));
+            let _ = TextOutW(mem, pad_x, pad_y, &line1);
+            let _ = TextOutW(mem, pad_x, pad_y + line_h, &line2);
+
+            let _ = BitBlt(screen_dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            let _ = SelectObject(mem, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_DESTROY => {
+                let _ = KillTimer(hwnd, 1);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                sample_tick();
+                let _ = InvalidateRect(hwnd, None, true);
+                LRESULT(0)
+            }
+            WM_NCHITTEST => {
+                let locked = lock_state().cfg.locked;
+                LRESULT(if locked { HTCLIENT } else { HTCAPTION } as isize)
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                paint(hwnd);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = ((wparam.0 >> 16) & 0xffff) as u32;
+                let suggested = *(lparam.0 as *const RECT);
+                {
+                    let mut st = lock_state();
+                    if let Some(old) = st.font.take() {
+                        let _ = DeleteObject(old.0);
+                    }
+                    st.font = Some(FontHandle(create_font(dpi)));
+                    st.dpi = dpi;
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                LRESULT(0)
+            }
+            WM_EXITSIZEMOVE => {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let mut st = lock_state();
+                st.cfg.x = r.left;
+                st.cfg.y = r.top;
+                st.cfg.width = (r.right - r.left).max(0) as u32;
+                st.cfg.height = (r.bottom - r.top).max(0) as u32;
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn run(cfg: AppConfig) -> std::io::Result<()> {
+        unsafe {
+            let system_dpi = {
+                let d = GetDpiForSystem();
+                if d == 0 { 96 } else { d }
+            };
+            let (def_w, def_h) = measure_default_size(system_dpi);
+            let (width, height) = if cfg.width > 0 && cfg.height > 0 {
+                (cfg.width as i32, cfg.height as i32)
+            } else {
+                (def_w, def_h)
+            };
+            let mut rect = if cfg.width > 0 && cfg.height > 0 {
+                PrepRect { left: cfg.x, top: cfg.y, right: cfg.x + width, bottom: cfg.y + height }
+            } else {
+                let work = primary_work_area();
+                let margin = (((system_dpi as i32) * 16) / 96).max(4);
+                let right = work.right - margin;
+                let bottom = work.bottom - margin;
+                PrepRect {
+                    left: right - width,
+                    top: bottom - height,
+                    right,
+                    bottom,
+                }
+            };
+            let areas = work_areas();
+            if !areas.is_empty() {
+                rect = clamp_whole_window(rect, &areas);
+            }
+
+            {
+                let mut st = lock_state();
+                st.cfg = cfg.clone();
+                st.dpi = system_dpi;
+            }
+
+            let instance: HINSTANCE =
+                GetModuleHandleW(None).expect("GetModuleHandleW failed").into();
+            let class_name = leak_wide("NetSpeedLiteWindow");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                hInstance: instance,
+                lpfnWndProc: Some(wndproc),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let title = leak_wide("NetSpeedLite");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                rect.left,
+                rect.top,
+                width,
+                height,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .map_err(|_| std::io::Error::last_os_error())?;
+
+            let alpha = ((clamp_opacity(cfg.opacity_percent) as u32 * 255) / 100) as u8;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+
+            {
+                let dpi = GetDpiForWindow(hwnd);
+                let mut st = lock_state();
+                st.dpi = if dpi == 0 { system_dpi } else { dpi };
+                st.font = Some(FontHandle(create_font(st.dpi)));
+            }
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetTimer(hwnd, 1, 1000, None);
+            sample_tick();
+            let _ = InvalidateRect(hwnd, None, true);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::run;

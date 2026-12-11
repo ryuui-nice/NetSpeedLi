@@ -19,6 +19,7 @@ impl RateSampler {
         Self { baseline: None }
     }
 
+    #[allow(dead_code)] // Task 8 电源恢复时接入
     pub fn reset(&mut self) {
         self.baseline = None;
     }

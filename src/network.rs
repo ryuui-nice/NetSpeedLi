@@ -151,11 +151,27 @@ mod platform {
         }
         out
     }
+    pub unsafe fn load_counter(luid: u64) -> Option<(u64, u64)> {
+        let rows = load_if_table();
+        rows.iter()
+            .find(|r| r.InterfaceLuid.Value == luid)
+            .map(|r| (r.InOctets, r.OutOctets))
+    }
 }
 
 #[cfg(windows)]
 pub fn load_candidates() -> Vec<RouteCandidate> {
     unsafe { platform::load_candidates() }
+}
+
+#[cfg(windows)]
+pub fn load_counter(luid: u64) -> Option<(u64, u64)> {
+    unsafe { platform::load_counter(luid) }
+}
+
+#[cfg(not(windows))]
+pub fn load_counter(_luid: u64) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(test)]

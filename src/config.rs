@@ -67,6 +67,7 @@ pub fn load(path: &Path) -> AppConfig {
     }
 }
 
+#[allow(dead_code)] // Task 7 菜单/退出保存时接入
 pub fn save_atomic(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
