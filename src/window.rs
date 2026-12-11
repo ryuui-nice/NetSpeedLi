@@ -82,14 +82,14 @@ mod imp {
                 EndPaint, EnumDisplayMonitors, FillRgn, GetDC, GetMonitorInfoW,
                 InvalidateRect,
                 GetTextExtentPoint32W, GetTextMetricsW, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXA,
+                MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
                 MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
                 SetBkMode, SetTextColor, TextOutW, HDC, HFONT, MONITORINFO, PAINTSTRUCT,
                 SRCCOPY, TEXTMETRICW, TRANSPARENT,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                HiDpi::{GetDpiForSystem, GetDpiForWindow},
+                HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI},
                 WindowsAndMessaging::*,
             },
         },
@@ -422,24 +422,32 @@ mod imp {
     }
 
     unsafe fn monitor_device_name(hwnd: HWND) -> String {
+        // 必须用 W 版扩展结构体（104 字节）配 GetMonitorInfoW；
+        // 误用 A 版（72 字节）会校验失败或栈溢出（终审复核发现并修复）。
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFOEXA {
+        let mut info = MONITORINFOEXW {
             monitorInfo: MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFOEXA>() as u32,
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
                 ..Default::default()
             },
             ..Default::default()
         };
         if GetMonitorInfoW(mon, &mut info.monitorInfo).as_bool() {
-            let bytes: Vec<u8> = info
-                .szDevice
-                .iter()
-                .take_while(|&&b| b != 0)
-                .map(|&b| b as u8)
-                .collect();
-            String::from_utf8_lossy(&bytes).into_owned()
+            let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            String::from_utf16_lossy(&info.szDevice[..end])
         } else {
             String::new()
+        }
+    }
+
+    /// 指定点所在显示器的有效 DPI（用于启动定尺寸；取不到时回退系统 DPI）。
+    unsafe fn dpi_at_point(x: i32, y: i32, fallback: u32) -> u32 {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (0u32, 0u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx
+        } else {
+            fallback
         }
     }
 
@@ -627,7 +635,19 @@ mod imp {
                 if d == 0 { 96 } else { d }
             };
             let measured = measure_default_size(system_dpi);
-            let (width, height) = super::startup_window_size(&cfg, system_dpi, measured);
+            // 定尺寸用窗口落点所在显示器的 DPI，而不是主屏系统 DPI：
+            // 副屏缩放不同时按主屏定尺寸会与副屏字号不匹配而裁字。
+            let target_dpi = if cfg.width > 0 && cfg.height > 0 {
+                dpi_at_point(cfg.x, cfg.y, system_dpi)
+            } else {
+                system_dpi
+            };
+            let measured = if target_dpi != system_dpi {
+                measure_default_size(target_dpi)
+            } else {
+                measured
+            };
+            let (width, height) = super::startup_window_size(&cfg, target_dpi, measured);
             let mut rect = if cfg.width > 0 && cfg.height > 0 {
                 PrepRect { left: cfg.x, top: cfg.y, right: cfg.x + width, bottom: cfg.y + height }
             } else {

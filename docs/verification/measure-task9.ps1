@@ -11,10 +11,10 @@ while ($sw.ElapsedMilliseconds -lt 5000) {
 }
 $sw.Stop()
 "StartupMs=$($sw.ElapsedMilliseconds) MainWindowHandle=$($p.MainWindowHandle)"
-Start-Sleep -Seconds 3
-$proc = Get-Process -Id $p.Id
-"WorkingSetMB=$([math]::Round($proc.WorkingSet64/1MB,2))"
-"PrivateMB=$([math]::Round($proc.PrivateMemorySize64/1MB,2))"
+# 先静置采样 60 秒 CPU（期间不要操作窗口），内存按设计在静置后测量。
 # 本机进程计数器实例需要括号形式，无括号写法会报路径转换错误。
 $samples = (Get-Counter '\Process(netspeedlite)\% Processor Time' -SampleInterval 1 -MaxSamples 60).CounterSamples.CookedValue
 "CPU60Avg=$([math]::Round(($samples | Measure-Object -Average).Average,3))"
+$proc = Get-Process -Id $p.Id
+"WorkingSetMB=$([math]::Round($proc.WorkingSet64/1MB,2))"
+"PrivateMB=$([math]::Round($proc.PrivateMemorySize64/1MB,2))"
