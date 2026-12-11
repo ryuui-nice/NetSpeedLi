@@ -1,5 +1,11 @@
 mod network;
+// sampler/text_format 在 Task 6 接入窗口主循环前暂无调用方。
+#[allow(dead_code)]
+mod sampler;
+#[allow(dead_code)]
+mod text_format;
 
+#[cfg(windows)]
 use network::{effective_metric, is_virtual};
 
 #[cfg(not(windows))]
