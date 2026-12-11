@@ -21,6 +21,16 @@ cargo build --release
 target\release\netspeedlite.exe
 ```
 
+一键打包脚本（测试 + Release 构建 + 生成 `dist\netspeedlite-v1.0.0-win-x64.zip`，
+内含 exe 与本 README）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+在 Linux/macOS 交叉构建机上可用 `scripts/build-package.sh`
+（默认目标 `x86_64-pc-windows-gnu`，可用环境变量 `TARGET`/`VERSION` 覆盖）。
+
 ## 运行与配置
 
 把 `netspeedlite.exe` 放到一个稳定目录后双击运行。若要使用开机启动，

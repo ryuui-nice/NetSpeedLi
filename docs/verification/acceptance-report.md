@@ -8,7 +8,7 @@
 | --- | --- |
 | exe | `netspeedlite.exe`（Release，`cargo build --release`） |
 | 大小 | 633,856 字节（约 0.60 MB，目标 ≤5 MB ✅） |
-| SHA256 | `9920cd6aa2dc9da715f3011da0a87d6554881f2dad58642b988d060d82795478`（第三轮修复版，PE Subsystem=2；性能脚本随本版复测刷新） |
+| SHA256 | `4a0c1e8310e83c5c4203ce9ff1c26bae5233a92ae9fd366d29b6b595d5b9a67c`（第三轮修复版 v1.0.0，本沙盒交叉构建产物；本机 MSVC 构建的哈希会因工具链/时间戳而不同） |
 | 测试机 | Windows 11 工作机（本地操作，单屏，Realtek Gaming 2.5GbE） |
 
 ## 性能实测（回填）
