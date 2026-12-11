@@ -1,4 +1,8 @@
 mod network;
+#[allow(dead_code)]
+mod config;
+#[allow(dead_code)]
+mod placement;
 // sampler/text_format 在 Task 6 接入窗口主循环前暂无调用方。
 #[allow(dead_code)]
 mod sampler;
